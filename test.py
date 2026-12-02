@@ -24,6 +24,7 @@ from config import (
     DATA_END_DATE,
     DATA_START_DATE,
     DEFAULT_DATASET_PROFILE,
+    DIRECT_OUTPUT_METHODS,
     DX,
     DY,
     DU_UNET_CKPT_NAME_TEMPLATE,
@@ -63,10 +64,12 @@ from utils.case_fields import csv_dates, write_case_archive
 from utils.physics import compute_eke, compute_grad_ssh
 from utils.run_config import (
     count_model_parameters,
+    existing_train_config_path,
     load_run_config,
     model_config_path,
     print_and_save_run_config,
 )
+from utils.ssim_reference import fit_raw_temperature_ssim_reference
 from utils.reproducibility import (
     build_reproducibility_report,
     configure_reproducibility,
@@ -589,13 +592,14 @@ def predict_2dto2d(args):
     sst = sample["sst"].unsqueeze(0).to(device)
     ssh_sss = sample["ssh_sss"].unsqueeze(0).to(device)
     config_target_var = args.target_var if is_joint else None
-    train_config_path = model_config_path(
+    train_config_path = existing_train_config_path(
         args.output_dir,
         model_name,
-        "train",
         target_var=config_target_var,
         run_tag=joint_depth_tag,
+        checkpoint_path=loaded_checkpoint,
     )
+    ssim_config = _evaluation_ssim_config(args, norm_stats["target"], depth_indices)
 
     if is_joint:
         param_stats = count_model_parameters(joint_model)
@@ -637,7 +641,10 @@ def predict_2dto2d(args):
             "stage": "test",
             "mode": "single_day",
             "single": True,
-            "experiment": joint_spec["experiment"] if is_joint else "B0",
+            "experiment": (
+                checkpoint_metadata.get("experiment", joint_spec["experiment"])
+                if is_joint else "B0"
+            ),
             "model": model_name,
             "method": args.method,
             "paradigm": PARADIGM_2DTO2D,
@@ -660,6 +667,7 @@ def predict_2dto2d(args):
                 "target_level": args.target_level,
                 "depth_indices": depth_indices,
                 "depth_m": depth_levels,
+                "horizontal_structure_metrics": _horizontal_structure_config(ssim_config),
             },
             "model_config": model_config,
             "training_strategy": load_training_strategy_reference(train_config_path),
@@ -728,7 +736,7 @@ def predict_2dto2d(args):
 
     args.case_month = int(dataset.months[t])
     args.case_climatology = np.asarray(norm_stats["target"]["climatology"])[:, depth_indices]
-    args.case_layer_std = np.asarray(norm_stats["target"]["layer_std"])[depth_indices]
+    args.case_ssim_config = ssim_config
 
     return y_pred, y_true, target_mask
 
@@ -850,6 +858,16 @@ def _joint_du_unet_checkpoint_candidates(args, dataset_num_depths):
     ]
     if os.path.basename(os.path.normpath(base_dir)) == args.target_var:
         directories.insert(0, base_dir)
+    if spec["method_key"] in DIRECT_OUTPUT_METHODS:
+        # Prefer the requested root and keep older nested checkpoints discoverable.
+        directories.insert(0, base_dir)
+        directories.extend(
+            get_checkpoint_dir(
+                PARADIGM_2DTO2D, spec["model_name"], base_dir,
+                target_var=target_var, legacy_layout=True,
+            )
+            for target_var in (args.target_var, None)
+        )
 
     requested_depth_indices = _du_unet_depth_indices(
         args, list(range(dataset_num_depths))
@@ -1058,7 +1076,7 @@ def _load_joint_du_unet_model(args, device, dataset):
 
     if spec["method_key"] in {"b3_depthformer", "b4_cplus"}:
         if not structured_checkpoint:
-            raise ValueError("深度自回归模型仅支持包含结构元数据的 checkpoint")
+            raise ValueError("DepthFormer 仅支持包含结构元数据的 checkpoint")
         build_kwargs = {
             "depth_values": metadata_model_config.get(
                 "depth_values", metadata.get("depth_m")
@@ -1088,6 +1106,12 @@ def _load_joint_du_unet_model(args, device, dataset):
                     "lon_range": metadata_model_config.get("lon_range"),
                     "source_lat_descending": metadata_model_config.get(
                         "source_lat_descending", False
+                    ),
+                    "decoding_mode": metadata_model_config.get(
+                        "decoding_mode", "autoregressive"
+                    ),
+                    "spatial_decode_chunk_size": metadata_model_config.get(
+                        "spatial_decode_chunk_size", 0
                     ),
                 }
             )
@@ -1160,6 +1184,43 @@ SSIM_WIN_SIZE = 11
 SSIM_SIGMA = 1.5
 SSIM_MIN_VALID_FRACTION = 0.8
 SSIM_DATA_RANGE_STD_MULTIPLIER = 6.0
+
+
+def _evaluation_ssim_config(args, target_stats, depth_indices):
+    if args.target_var == "temperature":
+        print("[SSIM] 从训练期原始温度拟合各层 P99−P1，不使用测试日期或模型预测。")
+        config = fit_raw_temperature_ssim_reference(
+            args.data_dir, args.dataset_profile, depth_indices,
+        )
+    else:
+        # The new protocol is for temperature; leave salinity SSIM unchanged.
+        layer_std = np.asarray(target_stats["layer_std"], dtype=np.float64)[depth_indices]
+        config = {
+            "field": "anomaly",
+            "anomaly_reference": "training_monthly_climatology",
+            "data_range": "6 * training_layer_std",
+            "data_range_by_depth": (SSIM_DATA_RANGE_STD_MULTIPLIER * layer_std).tolist(),
+        }
+    config.update(
+        win_size=SSIM_WIN_SIZE,
+        sigma=SSIM_SIGMA,
+        minimum_valid_fraction=SSIM_MIN_VALID_FRACTION,
+    )
+    return config
+
+
+def _horizontal_structure_config(ssim_config):
+    return {
+        "ssim": ssim_config,
+        "acc": {
+            "anomaly_reference": "training_monthly_climatology",
+            "definition": "masked_spatial_pearson_correlation",
+        },
+    }
+
+
+def _ssim_field(ssim_config):
+    return "raw" if ssim_config["field"] == "raw_temperature" else "anomaly"
 
 
 def _period_metric_units(target_var):
@@ -1473,13 +1534,17 @@ def evaluate_2dto2d_period(args, out_dir):
         if is_joint
         else None
     )
-    train_config_path = model_config_path(
+    train_config_path = existing_train_config_path(
         args.output_dir,
         model_name,
-        "train",
         target_var=config_target_var,
         run_tag=joint_depth_tag,
+        checkpoint_path=loaded_checkpoint,
     )
+    norm_stats = dataset.get_norm_stats()
+    target_stats = norm_stats["target"]
+    ssim_config = _evaluation_ssim_config(args, target_stats, depth_indices)
+    ssim_data_range = np.asarray(ssim_config["data_range_by_depth"], dtype=np.float64)
 
     args.case_metadata = print_and_save_run_config(
         f"{model_name} 时间段测试超参数",
@@ -1487,7 +1552,10 @@ def evaluate_2dto2d_period(args, out_dir):
             "stage": "test",
             "mode": "period",
             "single": False,
-            "experiment": joint_spec["experiment"] if is_joint else "B0",
+            "experiment": (
+                checkpoint_metadata.get("experiment", joint_spec["experiment"])
+                if is_joint else "B0"
+            ),
             "model": model_name,
             "method": args.method,
             "paradigm": PARADIGM_2DTO2D,
@@ -1524,19 +1592,7 @@ def evaluate_2dto2d_period(args, out_dir):
                 "panel_day_strategy": (
                     "manual" if args.panel_days else "ssim_acc_quantiles_p10_p50_p90"
                 ),
-                "horizontal_structure_metrics": {
-                    "ssim": {
-                        "anomaly_reference": "training_monthly_climatology",
-                        "win_size": SSIM_WIN_SIZE,
-                        "sigma": SSIM_SIGMA,
-                        "minimum_valid_fraction": SSIM_MIN_VALID_FRACTION,
-                        "data_range": "6 * training_layer_std",
-                    },
-                    "acc": {
-                        "anomaly_reference": "training_monthly_climatology",
-                        "definition": "masked_spatial_pearson_correlation",
-                    },
-                },
+                "horizontal_structure_metrics": _horizontal_structure_config(ssim_config),
             },
             "model_config": model_config,
             "training_strategy": load_training_strategy_reference(train_config_path),
@@ -1558,16 +1614,10 @@ def evaluate_2dto2d_period(args, out_dir):
             run_tag=joint_depth_tag,
         ),
     )
-    norm_stats = dataset.get_norm_stats()
     target_norm = _target_normalizer_for_depth_indices(norm_stats, depth_indices)
-    target_stats = norm_stats["target"]
     selected_training_climatology = np.asarray(
         target_stats["climatology"], dtype=np.float32
     )[:, depth_indices]
-    selected_layer_std = np.asarray(
-        target_stats["layer_std"], dtype=np.float64
-    )[depth_indices]
-    ssim_data_range = SSIM_DATA_RANGE_STD_MULTIPLIER * selected_layer_std
 
     overall_acc = RegressionMetricAccumulator()
     depth_acc = RegressionMetricAccumulator()
@@ -1629,6 +1679,7 @@ def evaluate_2dto2d_period(args, out_dir):
                     ssim_win_size=SSIM_WIN_SIZE,
                     ssim_sigma=SSIM_SIGMA,
                     ssim_min_valid_fraction=SSIM_MIN_VALID_FRACTION,
+                    ssim_field=_ssim_field(ssim_config),
                 )
             )
 
@@ -1755,6 +1806,8 @@ def evaluate_2dto2d_period(args, out_dir):
         payload["annual_equal_depth_mae"] = annual_equal_depth_mae
         payload["annual_equal_depth_rmse"] = annual_equal_depth_rmse
         payload["ssim_data_range_by_depth"] = ssim_data_range
+        payload["ssim_field"] = np.asarray(ssim_config["field"])
+        payload["ssim_data_range_definition"] = np.asarray(ssim_config["data_range"])
         payload["selected_panel_dates"] = np.asarray(
             [record["date"] for record in panel_day_records]
         )
@@ -1832,12 +1885,7 @@ def evaluate_2dto2d_period(args, out_dir):
                 "anomaly_reference": (
                     "2002-2021 training monthly climatology from normalization stats"
                 ),
-                "ssim": {
-                    "window": "11x11 Gaussian",
-                    "sigma": SSIM_SIGMA,
-                    "minimum_valid_ocean_fraction": SSIM_MIN_VALID_FRACTION,
-                    "data_range": "6 * training anomaly layer_std",
-                },
+                "ssim": ssim_config,
                 "acc": "masked spatial Pearson correlation of anomalies",
                 "structure_score": "(daily_mean_ssim + daily_mean_acc) / 2",
             },
@@ -1984,11 +2032,13 @@ def save_outputs(args, y_pred, y_true, out_dir, mask=None):
                 metrics = compute_day_depth_metrics(
                     y_true[:, target_levels], y_pred[:, target_levels], mask[:, target_levels],
                     np.asarray([args.case_month]), args.case_climatology[:, target_levels],
-                    SSIM_DATA_RANGE_STD_MULTIPLIER * args.case_layer_std[target_levels],
+                    np.asarray(args.case_ssim_config["data_range_by_depth"])[target_levels],
                     ssim_win_size=SSIM_WIN_SIZE, ssim_sigma=SSIM_SIGMA,
                     ssim_min_valid_fraction=SSIM_MIN_VALID_FRACTION,
+                    ssim_field=_ssim_field(args.case_ssim_config),
                 )
                 case.update({name: value[0] for name, value in metrics.items()})
+                summary["horizontal_structure_metrics"] = _horizontal_structure_config(args.case_ssim_config)
                 summary["case_fields"] = _save_joint_case_fields_archive(
                     args, os.path.join(out_dir, "case_fields"), out_dir,
                     [{"date": day, "role": "manual"}], target_levels,

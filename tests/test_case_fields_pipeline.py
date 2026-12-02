@@ -15,9 +15,9 @@ import numpy as np
 import torch
 
 import test as evaluation
-from config import GLORYS12V1_DEPTH_LEVELS_28M
+from config import GLORYS12V1_DEPTH_LEVELS_28M, get_2dto2d_filenames
 from utils.case_fields import load_comparison, read_case_archive, write_case_archive
-from utils.metrics import scalar_metrics
+from utils.metrics import masked_ssim, scalar_metrics
 from utils.viz_layer_2d import plot_horizontal_comparison
 from utils.viz_layer_profile import plot_section_comparison
 
@@ -268,10 +268,19 @@ class SmallModel(torch.nn.Module):
     def model_config(self):
         return {"depth_attention": "causal", "output_patch_size": 8}
 
+    def parameter_count_by_component(self):
+        return {"total": 0}
 
-def evaluation_args(output_root, automatic=False, single=False):
-    command = ["test.py", "--method", "B3_DepthFormer", "--dataset-profile", "glorys12v1_all_size",
-               "--data-dir", "unused", "--output-dir", str(output_root), "--checkpoint", "/server/best.pth",
+
+def evaluation_args(output_root, automatic=False, single=False, method="B3_DepthFormer"):
+    profile = "glorys12v1_all_size"
+    y, x = np.mgrid[:13, :12]
+    raw = (np.arange(4)[:, None, None, None] * 0.2 + np.arange(28)[None, :, None, None]
+           + x * 0.05 + y * 0.07).astype(np.float32)
+    raw[:, :, 0, 0] = np.nan
+    np.save(output_root / get_2dto2d_filenames("temperature", profile)["target"], raw)
+    command = ["test.py", "--method", method, "--dataset-profile", profile,
+               "--data-dir", str(output_root), "--output-dir", str(output_root), "--checkpoint", "/server/best.pth",
                "--depth-indices", "0,4,9,17,24,27", "--target-levels", "3,5", "--quality-report"]
     if single:
         command += ["--select-day", "2002-01-02"]
@@ -312,6 +321,12 @@ class EvaluationExportTest(unittest.TestCase):
             np.testing.assert_allclose((archive["prediction"] - archive["truth"])[archive["valid_mask"]], 0.1, atol=2e-6)
             with np.load(next(root.glob("evaluation_metrics*.npz"))) as metrics:
                 self.assertAlmostEqual(float(metrics["overall_mae"]), 0.1, places=5)
+                self.assertEqual(metrics["ssim_field"].item(), "raw_temperature")
+                raw_ssim, _ = masked_ssim(
+                    archive["truth"][0, 0], archive["prediction"][0, 0],
+                    archive["valid_mask"][0, 0], metrics["ssim_data_range_by_depth"][3],
+                )
+                self.assertAlmostEqual(float(archive["ssim"][0, 0]), raw_ssim)
             summary = json.loads(next(root.glob("summary*.json")).read_text())
             self.assertFalse(summary["spatial_panels"]["enabled"])
             self.assertTrue(summary["case_fields"]["file"].startswith("case_fields/"))
@@ -332,7 +347,7 @@ class EvaluationExportTest(unittest.TestCase):
     def test_single_day_export_preserves_prediction_and_scalar_metrics(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            args, model = evaluation_args(root, single=True), SmallModel()
+            args, model = evaluation_args(root, single=True, method="B4_CPlus"), SmallModel()
             with fake_evaluation(evaluation, model):
                 prediction, truth, mask = evaluation.predict_2dto2d(args)
                 reference = scalar_metrics(truth, prediction, mask)
@@ -343,6 +358,10 @@ class EvaluationExportTest(unittest.TestCase):
             np.testing.assert_array_equal(np.load(next(root.glob("pred*.npy"))), prediction)
             summary = json.loads(next(root.glob("summary*.json")).read_text())
             self.assertEqual(summary["variables"]["temperature"], reference)
+            self.assertEqual(summary["horizontal_structure_metrics"]["ssim"]["field"], "raw_temperature")
+            config = json.loads(next(root.glob("B4_CPlus_test_config_temperature_*.json")).read_text())
+            self.assertEqual(config["paths"]["output_dir"], str(root))
+            self.assertFalse((root / "2dto2d").exists())
             self.assertFalse(list(root.rglob("*.png")))
 
 

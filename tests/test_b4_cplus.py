@@ -24,7 +24,7 @@ DEPTH_INDICES = [0, 4, 9]
 DEPTH_VALUES = [GLORYS12V1_DEPTH_LEVELS_28M[index] for index in DEPTH_INDICES]
 
 
-def tiny_model():
+def tiny_model(**kwargs):
     return B4CPlusDepthFormer(
         depth_values=DEPTH_VALUES,
         d_model=16,
@@ -37,6 +37,7 @@ def tiny_model():
         fusion_channels=8,
         output_patch_size=8,
         base_grid_size=(2, 2),
+        **kwargs,
     )
 
 
@@ -216,8 +217,74 @@ class B4CPlusTest(unittest.TestCase):
                 layer.memory_cross_attention, torch.nn.MultiheadAttention
             )
 
+    def test_bidirectional_attention_lets_shallow_queries_read_deep_queries(self):
+        torch.manual_seed(42)
+        causal = tiny_model(decoding_mode="parallel").eval()
+        bidirectional = tiny_model(
+            decoding_mode="parallel", depth_attention="bidirectional"
+        ).eval()
+        bidirectional.load_state_dict(causal.state_dict())
+        query = torch.randn(2, 3, 4, 16)
+        memory = torch.randn(2, 4, 16)
+        changed = query.clone()
+        changed[:, -1, :, :4] += 5
+        with torch.no_grad():
+            torch.testing.assert_close(
+                causal.depth_decoder(query, memory)[:, 0],
+                causal.depth_decoder(changed, memory)[:, 0],
+            )
+            shallow = bidirectional.depth_decoder(query, memory)[:, 0]
+            shallow_changed = bidirectional.depth_decoder(changed, memory)[:, 0]
+        self.assertFalse(torch.allclose(shallow, shallow_changed))
+
+    def test_parallel_chunking_preserves_predictions_and_gradients(self):
+        torch.manual_seed(42)
+        kwargs = {"decoding_mode": "parallel", "depth_attention": "bidirectional"}
+        full = tiny_model(**kwargs, spatial_decode_chunk_size=0)
+        chunked = tiny_model(**kwargs, spatial_decode_chunk_size=2)
+        chunked.load_state_dict(full.state_dict())
+        self.assertIsNone(chunked.previous_field_embedding)
+        batch = synthetic_batch(batch_size=2)
+        inputs = (batch["sst"], batch["ssh_sss"])
+        with self.assertRaisesRegex(ValueError, "并行解码不接收 target"):
+            chunked(*inputs, target=batch["target"])
+
+        depth_counts = []
+        hook = chunked.depth_decoder.register_forward_pre_hook(
+            lambda _module, args: depth_counts.append(args[0].shape[1])
+        )
+        reference = full(*inputs, output_size=(17, 19))
+        grouped = chunked(*inputs, output_size=(17, 19))
+        self.assertEqual(depth_counts, [len(DEPTH_VALUES)])
+        hook.remove()
+        self.assertEqual(grouped.shape, batch["target"].shape)
+        torch.testing.assert_close(grouped, reference, rtol=1e-5, atol=2e-6)
+
+        for output in (reference, grouped):
+            masked_depth_mean_rmse_loss(
+                output, batch["target"], batch["target_mask"]
+            ).backward()
+        for (name, parameter), (_, grouped_parameter) in zip(
+            full.named_parameters(), chunked.named_parameters()
+        ):
+            with self.subTest(parameter=name):
+                self.assertIsNotNone(grouped_parameter.grad)
+                torch.testing.assert_close(
+                    parameter.grad, grouped_parameter.grad, rtol=2e-4, atol=2e-6
+                )
+
     def test_structured_checkpoint_round_trip(self):
-        model = tiny_model().eval()
+        for decoding_mode in ("autoregressive", "parallel"):
+            with self.subTest(decoding_mode=decoding_mode):
+                model = tiny_model(
+                    decoding_mode=decoding_mode,
+                    depth_attention=(
+                        "bidirectional" if decoding_mode == "parallel" else "causal"
+                    ),
+                ).eval()
+                self._check_structured_checkpoint(model)
+
+    def _check_structured_checkpoint(self, model):
         depth_tag = joint_du_unet_depth_tag(DEPTH_INDICES, 28)
         with tempfile.TemporaryDirectory() as temporary_root:
             checkpoint_dir = get_checkpoint_dir(
@@ -249,6 +316,9 @@ class B4CPlusTest(unittest.TestCase):
                     "source_depth_indices": DEPTH_INDICES,
                 },
             }
+            if model.decoding_mode == "autoregressive":
+                metadata["model_config"].pop("decoding_mode")
+                metadata["model_config"].pop("spatial_decode_chunk_size")
             torch.save(
                 {
                     "format_version": 1,

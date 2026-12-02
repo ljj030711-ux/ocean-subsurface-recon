@@ -1,4 +1,4 @@
-"""B4-owned causal depth decoder with surface-memory cross-attention."""
+"""B4 depth attention and surface-memory cross-attention."""
 
 import copy
 
@@ -35,7 +35,7 @@ class CausalDepthDecoderLayer(nn.Module):
         )
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, query, memory, causal_mask):
+    def forward(self, query, memory, attention_mask):
         if query.ndim != 4 or memory.ndim != 3:
             raise ValueError("decoder query/memory 应分别为 (B,D,N,d)/(B,N,d)")
         batch, num_depths, num_patches, embed_dim = query.shape
@@ -55,7 +55,7 @@ class CausalDepthDecoderLayer(nn.Module):
             normalized,
             normalized,
             normalized,
-            attn_mask=causal_mask,
+            attn_mask=attention_mask,
             need_weights=False,
         )
         depth_tokens = depth_tokens + self.dropout(attended)
@@ -91,7 +91,7 @@ class CausalDepthDecoderLayer(nn.Module):
 
 
 class CausalDepthDecoder(nn.Module):
-    """Stack B4 causal depth-decoder layers and apply final normalization."""
+    """Stack masked or bidirectional depth-decoder layers."""
 
     def __init__(
         self,
@@ -105,9 +105,9 @@ class CausalDepthDecoder(nn.Module):
         super().__init__()
         if int(num_layers) <= 0:
             raise ValueError("decoder num_layers 必须大于0")
-        if depth_attention not in {"causal", "independent"}:
+        if depth_attention not in {"causal", "independent", "bidirectional"}:
             raise ValueError(
-                "depth_attention 必须是 causal 或 independent，"
+                "depth_attention 必须是 causal、independent 或 bidirectional，"
                 f"实际为 {depth_attention!r}"
             )
         self.depth_attention_mode = depth_attention
@@ -136,8 +136,10 @@ class CausalDepthDecoder(nn.Module):
     def forward(self, query, memory):
         if self.depth_attention_mode == "causal":
             mask = self.causal_mask(query.shape[1], query.device)
-        else:
+        elif self.depth_attention_mode == "independent":
             mask = self.independent_mask(query.shape[1], query.device)
+        else:
+            mask = None
         for layer in self.layers:
             query = layer(query, memory, mask)
         return self.norm(query)

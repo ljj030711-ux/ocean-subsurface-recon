@@ -315,6 +315,8 @@ def build_model(method, **kwargs):
                 "base_grid_size", B4_CPLUS_BASE_GRID_SIZE
             ),
             depth_attention=kwargs.get("depth_attention", "causal"),
+            decoding_mode=kwargs.get("decoding_mode", "autoregressive"),
+            spatial_decode_chunk_size=kwargs.get("spatial_decode_chunk_size"),
             lat_range=kwargs.get("lat_range", (0.0, 24.0)),
             lon_range=kwargs.get("lon_range", (105.0, 121.0)),
             source_lat_descending=kwargs.get("source_lat_descending", False),
@@ -331,6 +333,28 @@ def build_model(method, **kwargs):
             out_vars=kwargs.get("out_vars", TWODTO3D_OUT_VARS),
         )
     raise ValueError(f"未识别的方法: {method}")
+
+
+def build_adamw_cosine_optimization(model, lr, weight_decay, epochs):
+    """Build the optimizer, scheduler, and run metadata for joint-depth training."""
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(epochs, 1), eta_min=lr * 0.05
+    )
+    strategy = {
+        "optimizer": {
+            "name": type(optimizer).__name__,
+            "lr": lr,
+            "weight_decay": weight_decay,
+        },
+        "scheduler": {
+            "name": type(scheduler).__name__,
+            "t_max_epochs": scheduler.T_max,
+            "eta_min": scheduler.eta_min,
+            "step_on": "epoch",
+        },
+    }
+    return optimizer, scheduler, strategy
 
 
 def get_device():
@@ -462,7 +486,7 @@ def train_b3_depthformer_epoch(
     device,
     teacher_forcing_ratio,
 ):
-    """Train B3 with selected normalized depths and scheduled sampling."""
+    """Train with selected normalized depths and optional temperature feedback."""
     model.train()
     total, count = 0.0, 0
     for batch in loader:
@@ -470,13 +494,10 @@ def train_b3_depthformer_epoch(
         ssh_sss = batch["ssh_sss"].to(device, non_blocking=True)
         target = batch["target"].to(device, non_blocking=True)
         target_mask = batch["target_mask"].to(device, non_blocking=True)
-        pred = model(
-            sst,
-            ssh_sss,
-            target=target,
-            output_size=target.shape[-2:],
-            teacher_forcing_ratio=teacher_forcing_ratio,
-        )
+        model_inputs = {"output_size": target.shape[-2:]}
+        if teacher_forcing_ratio is not None:
+            model_inputs.update(target=target, teacher_forcing_ratio=teacher_forcing_ratio)
+        pred = model(sst, ssh_sss, **model_inputs)
         loss = masked_depth_mean_rmse_loss(pred, target, target_mask)
         optimizer.zero_grad()
         loss.backward()
@@ -488,7 +509,7 @@ def train_b3_depthformer_epoch(
 
 
 def validate_b3_depthformer(model, loader, device):
-    """Validate under the same fully autoregressive condition used at test time."""
+    """Validate using the same surface-only inputs as inference."""
     model.eval()
     total, count = 0.0, 0
     with torch.no_grad():
@@ -581,19 +602,26 @@ def train_one_model(
     patience_cnt = 0
     train_losses, val_losses, epoch_times_seconds = [], [], []
     training_started = time.perf_counter()
+    parallel_decode = (
+        method == "b4_cplus" and getattr(model, "decoding_mode", None) == "parallel"
+    )
+    track_peak_memory = parallel_decode and torch.device(device).type == "cuda"
 
     for epoch in range(epochs):
         epoch_started = time.perf_counter()
+        if track_peak_memory:
+            torch.cuda.reset_peak_memory_stats(device)
         teacher_forcing_ratio = None
         if method == "ocean_transformer":
             t_loss = train_2dto3d_epoch(model, train_loader, optimizer, device, criterion)
             v_loss = validate_2dto3d(model, val_loader, device, criterion)
         elif method in {"b3_depthformer", "b4_cplus"}:
-            if teacher_forcing_schedule is None:
-                raise ValueError("深度自回归模型训练缺少 teacher_forcing_schedule")
-            teacher_forcing_ratio = teacher_forcing_ratio_for_epoch(
-                epoch, *teacher_forcing_schedule
-            )
+            if not parallel_decode:
+                if teacher_forcing_schedule is None:
+                    raise ValueError("深度自回归模型训练缺少 teacher_forcing_schedule")
+                teacher_forcing_ratio = teacher_forcing_ratio_for_epoch(
+                    epoch, *teacher_forcing_schedule
+                )
             t_loss = train_b3_depthformer_epoch(
                 model,
                 train_loader,
@@ -630,10 +658,18 @@ def train_one_model(
         )
         epoch_elapsed = time.perf_counter() - epoch_started
         epoch_times_seconds.append(epoch_elapsed)
+        memory_text = ""
+        if track_peak_memory:
+            peak_allocated = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
+            peak_reserved = torch.cuda.max_memory_reserved(device) / (1024 ** 3)
+            memory_text = (
+                f" | CUDA peak allocated: {peak_allocated:.2f} GiB"
+                f" | peak reserved: {peak_reserved:.2f} GiB"
+            )
         print(
             f"Epoch [{epoch + 1}/{epochs}] | Train: {t_loss:.6f} | "
             f"Val: {v_loss:.6f} | LR: {lr_now:.2e}{teacher_text} | "
-            f"Time: {epoch_elapsed:.2f}s"
+            f"Time: {epoch_elapsed:.2f}s{memory_text}"
         )
 
         if v_loss < best_val:
@@ -915,8 +951,19 @@ def parse_args():
     )
     b4.add_argument(
         "--b4-depth-attention",
-        choices=["causal", "independent"],
+        choices=["causal", "independent", "bidirectional"],
         default="causal",
+        help="bidirectional 仅适用于并行解码",
+    )
+    b4.add_argument(
+        "--b4-decoding-mode",
+        choices=["autoregressive", "parallel"],
+        default="autoregressive",
+    )
+    b4.add_argument(
+        "--b4-spatial-decode-chunk-size",
+        type=int,
+        help="并行模式中每组 U-Net 恢复的深度数，默认 4，设为 0 一次恢复全部",
     )
     return parser.parse_args()
 
@@ -1264,27 +1311,28 @@ def main():
             print(f"深度 {depth_m}m 训练完成，best val={best_val:.6f}")
         return
 
+    is_b3 = method == "b3_depthformer"
+    epochs = args.epochs or (B3_DEPTHFORMER_EPOCHS if is_b3 else B4_CPLUS_EPOCHS)
+    batch_size = args.batch_size or (
+        B3_DEPTHFORMER_BATCH_SIZE if is_b3 else B4_CPLUS_BATCH_SIZE
+    )
+    lr = args.lr or (B3_DEPTHFORMER_LR if is_b3 else B4_CPLUS_LR)
+    patience = args.patience or (
+        B3_DEPTHFORMER_PATIENCE if is_b3 else B4_CPLUS_PATIENCE
+    )
+    weight_decay = B3_DEPTHFORMER_WEIGHT_DECAY if is_b3 else B4_CPLUS_WEIGHT_DECAY
+
     if method in {"b3_depthformer", "b4_cplus"}:
         is_b4 = method == "b4_cplus"
+        parallel_decode = is_b4 and args.b4_decoding_mode == "parallel"
         model_label = "B4_CPlus" if is_b4 else "B3_DepthFormer"
         experiment_name = (
             "B4_CPlus_native_single_regrid_depthformer"
             if is_b4
             else "B3_BOS_depth_autoregressive"
         )
-        epochs = args.epochs or (
-            B4_CPLUS_EPOCHS if is_b4 else B3_DEPTHFORMER_EPOCHS
-        )
-        batch_size = args.batch_size or (
-            B4_CPLUS_BATCH_SIZE if is_b4 else B3_DEPTHFORMER_BATCH_SIZE
-        )
-        lr = args.lr or (B4_CPLUS_LR if is_b4 else B3_DEPTHFORMER_LR)
-        patience = args.patience or (
-            B4_CPLUS_PATIENCE if is_b4 else B3_DEPTHFORMER_PATIENCE
-        )
-        weight_decay = (
-            B4_CPLUS_WEIGHT_DECAY if is_b4 else B3_DEPTHFORMER_WEIGHT_DECAY
-        )
+        if parallel_decode:
+            experiment_name = f"B4_CPlus_parallel_{args.b4_depth_attention}_depthformer"
         depth_indices = parse_depth_indices(args.depth_indices, depth_levels)
         if depth_indices != sorted(depth_indices):
             raise ValueError(
@@ -1316,6 +1364,8 @@ def main():
                     args.b4_base_grid_width,
                 ),
                 "depth_attention": args.b4_depth_attention,
+                "decoding_mode": args.b4_decoding_mode,
+                "spatial_decode_chunk_size": args.b4_spatial_decode_chunk_size,
                 "lat_range": lat_range,
                 "lon_range": lon_range,
                 "source_lat_descending": args.b4_source_lat_descending,
@@ -1360,31 +1410,40 @@ def main():
             shuffle=False,
             **val_loader_kwargs,
         )
-        optimizer = torch.optim.AdamW(
-            model.parameters(),
-            lr=lr,
-            weight_decay=weight_decay,
+        optimizer, scheduler, optimization_strategy = build_adamw_cosine_optimization(
+            model, lr, weight_decay, epochs
         )
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer,
-            T_max=max(epochs, 1),
-            eta_min=lr * 0.05,
-        )
-        teacher_forcing_schedule = (
-            (
-                args.b4_teacher_forcing_start,
-                args.b4_teacher_forcing_end,
-                args.b4_teacher_forcing_decay_epochs,
+        teacher_forcing_schedule = None
+        teacher_forcing_config = {"enabled": False}
+        teacher_forcing_hyperparameters = {}
+        if not parallel_decode:
+            teacher_forcing_schedule = (
+                (
+                    args.b4_teacher_forcing_start,
+                    args.b4_teacher_forcing_end,
+                    args.b4_teacher_forcing_decay_epochs,
+                )
+                if is_b4
+                else (
+                    args.b3_teacher_forcing_start,
+                    args.b3_teacher_forcing_end,
+                    args.b3_teacher_forcing_decay_epochs,
+                )
             )
-            if is_b4
-            else (
-                args.b3_teacher_forcing_start,
-                args.b3_teacher_forcing_end,
-                args.b3_teacher_forcing_decay_epochs,
-            )
-        )
-        # Validate the complete schedule before creating any artifacts.
-        teacher_forcing_ratio_for_epoch(0, *teacher_forcing_schedule)
+            teacher_forcing_ratio_for_epoch(0, *teacher_forcing_schedule)
+            tf_start, tf_end, tf_decay_epochs = teacher_forcing_schedule
+            teacher_forcing_config = {
+                "start_ratio": tf_start,
+                "end_ratio": tf_end,
+                "linear_decay_epochs": tf_decay_epochs,
+                "selection": "per_sample_Bernoulli",
+                "validation_ratio": 0.0,
+            }
+            teacher_forcing_hyperparameters = {
+                "teacher_forcing_start": tf_start,
+                "teacher_forcing_end": tf_end,
+                "teacher_forcing_decay_epochs": tf_decay_epochs,
+            }
 
         ckpt_template = (
             B4_CPLUS_CKPT_NAME_TEMPLATE
@@ -1421,28 +1480,12 @@ def main():
             "epoch": {"planned": epochs, "indexing": "1_based"},
             "early_stopping": {
                 "enabled": True,
-                "monitor": "autoregressive_val_loss",
+                "monitor": "parallel_val_loss" if parallel_decode else "autoregressive_val_loss",
                 "mode": "min",
                 "patience": patience,
             },
-            "optimizer": {
-                "name": "AdamW",
-                "lr": lr,
-                "weight_decay": weight_decay,
-            },
-            "scheduler": {
-                "name": "CosineAnnealingLR",
-                "t_max_epochs": epochs,
-                "eta_min": lr * 0.05,
-                "step_on": "epoch",
-            },
-            "teacher_forcing": {
-                "start_ratio": teacher_forcing_schedule[0],
-                "end_ratio": teacher_forcing_schedule[1],
-                "linear_decay_epochs": teacher_forcing_schedule[2],
-                "selection": "per_sample_Bernoulli",
-                "validation_ratio": 0.0,
-            },
+            **optimization_strategy,
+            "teacher_forcing": teacher_forcing_config,
         }
         config_path = model_config_path(
             args.output_dir,
@@ -1465,6 +1508,8 @@ def main():
             "model_config": architecture_config,
             "reproducibility": reproducibility,
         }
+        if parallel_decode:
+            checkpoint_metadata["experiment"] = experiment_name
         print_and_save_run_config(
             f"{model_label} 训练超参数",
             {
@@ -1515,9 +1560,7 @@ def main():
                     "patience": patience,
                     "depth_indices": depth_indices,
                     "depth_m": selected_depth_levels,
-                    "teacher_forcing_start": teacher_forcing_schedule[0],
-                    "teacher_forcing_end": teacher_forcing_schedule[1],
-                    "teacher_forcing_decay_epochs": teacher_forcing_schedule[2],
+                    **teacher_forcing_hyperparameters,
                     "depth_attention": model_kwargs["depth_attention"],
                 },
                 "training_strategy": training_strategy,
@@ -1561,17 +1604,19 @@ def main():
             checkpoint_metadata=checkpoint_metadata,
             teacher_forcing_schedule=teacher_forcing_schedule,
         )
-        teacher_forcing_ratios = [
-            teacher_forcing_ratio_for_epoch(epoch, *teacher_forcing_schedule)
-            for epoch in range(len(train_losses))
-        ]
+        history_extra = {}
+        if teacher_forcing_schedule is not None:
+            history_extra["teacher_forcing_ratios"] = np.asarray(
+                [
+                    teacher_forcing_ratio_for_epoch(epoch, *teacher_forcing_schedule)
+                    for epoch in range(len(train_losses))
+                ],
+                dtype=np.float32,
+            )
         np.savez(
             history_path,
             train_losses=np.asarray(train_losses, dtype=np.float32),
             val_losses=np.asarray(val_losses, dtype=np.float32),
-            teacher_forcing_ratios=np.asarray(
-                teacher_forcing_ratios, dtype=np.float32
-            ),
             epoch_times_seconds=np.asarray(epoch_times_seconds, dtype=np.float64),
             total_training_seconds=np.asarray(
                 total_training_seconds, dtype=np.float64
@@ -1579,11 +1624,13 @@ def main():
             seed=np.asarray(args.seed, dtype=np.int64),
             depth_indices=np.asarray(depth_indices, dtype=np.int64),
             depth_m=np.asarray(selected_depth_levels, dtype=np.float32),
+            **history_extra,
         )
         save_loss_curve(train_losses, val_losses, curve_path)
+        decoding_label = "并行解码" if parallel_decode else "自回归"
         print(
-            f"\n{model_label} 深度自回归训练完成。"
-            f"最佳自回归验证损失: {best_val:.6f}"
+            f"\n{model_label} 深度{decoding_label}训练完成。"
+            f"最佳{decoding_label}验证损失: {best_val:.6f}"
         )
         print(f"最佳权重: {ckpt_path}")
         return
@@ -1611,10 +1658,6 @@ def main():
             if is_duvit
             else JOINT_DU_UNET_LOSS_CURVE_TEMPLATE
         )
-        epochs = args.epochs or DU_UNET_EPOCHS
-        batch_size = args.batch_size or DU_UNET_BATCH_SIZE
-        lr = args.lr or DU_UNET_LR
-        patience = args.patience or DU_UNET_PATIENCE
         depth_indices = parse_depth_indices(args.depth_indices, depth_levels)
         selected_depth_levels = [depth_levels[idx] for idx in depth_indices]
         num_outputs = len(depth_indices)
@@ -1636,7 +1679,6 @@ def main():
         )
         architecture_config["source_depth_indices"] = list(depth_indices)
         param_stats = count_model_parameters(model)
-        scheduler_step_size = max(epochs // 3, 1)
         train_loader_kwargs = dataloader_kwargs(args, device, seed_offset=0)
         val_loader_kwargs = dataloader_kwargs(args, device, seed_offset=1)
 
@@ -1652,11 +1694,8 @@ def main():
             shuffle=False,
             **val_loader_kwargs,
         )
-        optimizer = torch.optim.Adam(
-            model.parameters(), lr=lr, weight_decay=DU_UNET_WEIGHT_DECAY
-        )
-        scheduler = torch.optim.lr_scheduler.StepLR(
-            optimizer, step_size=scheduler_step_size, gamma=0.5
+        optimizer, scheduler, optimization_strategy = build_adamw_cosine_optimization(
+            model, lr, weight_decay, epochs
         )
 
         ckpt_name = ckpt_template.format(
@@ -1684,17 +1723,7 @@ def main():
                 "mode": "min",
                 "patience": patience,
             },
-            "optimizer": {
-                "name": "Adam",
-                "lr": lr,
-                "weight_decay": DU_UNET_WEIGHT_DECAY,
-            },
-            "scheduler": {
-                "name": "StepLR",
-                "step_size": scheduler_step_size,
-                "gamma": 0.5,
-                "step_on": "epoch",
-            },
+            **optimization_strategy,
             "warmup": {
                 "enabled": False,
                 "epochs": 0,
@@ -1753,7 +1782,7 @@ def main():
                     "batch_size": batch_size,
                     "lr": lr,
                     "learning_rate": lr,
-                    "weight_decay": DU_UNET_WEIGHT_DECAY,
+                    "weight_decay": weight_decay,
                     "patience": patience,
                     "depth_indices": depth_indices,
                     "depth_m": selected_depth_levels,
@@ -1763,6 +1792,7 @@ def main():
                 "loss_config": {
                     "name": "masked_depth_mean_rmse_loss",
                     "description": "mean of per-depth masked RMSE",
+                    "depth_weighting": "equal",
                     "vertical_regularization": False,
                 },
                 "parameter_count": param_stats,

@@ -48,6 +48,7 @@ PARADIGM_2DTO2D_METHODS = {
     "b4_cplus",
 }
 PARADIGM_2DTO3D_METHODS = {"2dvar", "modas", "ocean_transformer"}
+DIRECT_OUTPUT_METHODS = {"joint_du_unet", "joint_duvit", "b4_cplus"}
 
 # 指定 26 层深度（旧参数， 单位 m）
 DEPTH_LEVELS_26M = [
@@ -67,19 +68,26 @@ GLORYS12V1_DEPTH_LEVELS_28M = [
     130.666000, 155.850700, 186.125600, 222.475200, 266.040300,
 ]
 
-# 结果保存路径拼接；target_var 用于 Du_Unet 的温度/盐度分目录。
-def get_output_dir(paradigm, method, base_dir=OUTPUTS_ROOT, target_var=None):
+# B1、B2、B4 直接使用调用者提供的实验目录。
+def get_output_dir(
+    paradigm, method, base_dir=OUTPUTS_ROOT, target_var=None, *, legacy_layout=False
+):
+    if (
+        paradigm == PARADIGM_2DTO2D
+        and method.lower() in DIRECT_OUTPUT_METHODS
+        and not legacy_layout
+    ):
+        return str(base_dir)
     path = f"{base_dir}/{paradigm}/{method}"
     if target_var:
         path = f"{path}/{target_var}"
     return path
 
 
-def get_checkpoint_dir(paradigm, method, base_dir=CHECKPOINTS_ROOT, target_var=None):
-    path = f"{base_dir}/{paradigm}/{method}"
-    if target_var:
-        path = f"{path}/{target_var}"
-    return path
+def get_checkpoint_dir(
+    paradigm, method, base_dir=CHECKPOINTS_ROOT, target_var=None, *, legacy_layout=False
+):
+    return get_output_dir(paradigm, method, base_dir, target_var, legacy_layout=legacy_layout)
 
 
 # ==================== 数据文件管理 ====================

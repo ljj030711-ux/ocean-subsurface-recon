@@ -25,3 +25,5 @@ scripts/*
 !scripts/deploy_upload.sh
 !scripts/smoke_b3.py
 !scripts/run_depth_fusion_ablation.py
+analysis/
+comparison_figures/

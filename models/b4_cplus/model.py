@@ -2,6 +2,7 @@
 
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
 from models.b4_cplus.decoder import CausalDepthDecoder
 from models.b4_cplus.embeddings import (
@@ -13,7 +14,7 @@ from models.b4_cplus.unet import CPlusSurfaceEncoder, CPlusUNetDecoder
 
 
 class B4CPlusDepthFormer(nn.Module):
-    """C+ spatial backbone retaining the B3 causal depth Transformer."""
+    """C+ spatial backbone with autoregressive or parallel depth decoding."""
 
     def __init__(
         self,
@@ -32,6 +33,8 @@ class B4CPlusDepthFormer(nn.Module):
         lat_range=(0.0, 24.0),
         lon_range=(105.0, 121.0),
         source_lat_descending=False,
+        decoding_mode="autoregressive",
+        spatial_decode_chunk_size=None,
     ):
         super().__init__()
         self.d_model = int(d_model)
@@ -45,6 +48,21 @@ class B4CPlusDepthFormer(nn.Module):
         self.output_patch_size = int(output_patch_size)
         self.base_grid_size = tuple(int(value) for value in base_grid_size)
         self.depth_attention = str(depth_attention)
+        self.decoding_mode = str(decoding_mode)
+        if self.decoding_mode not in {"autoregressive", "parallel"}:
+            raise ValueError("decoding_mode 必须是 autoregressive 或 parallel")
+        if (
+            self.depth_attention == "bidirectional"
+            and self.decoding_mode != "parallel"
+        ):
+            raise ValueError("双向深度注意力要求使用 parallel 解码")
+        if spatial_decode_chunk_size is None:
+            spatial_decode_chunk_size = 4 if self.decoding_mode == "parallel" else 0
+        self.spatial_decode_chunk_size = int(spatial_decode_chunk_size)
+        if self.spatial_decode_chunk_size < 0:
+            raise ValueError("spatial_decode_chunk_size 必须大于或等于 0")
+        if self.spatial_decode_chunk_size and self.decoding_mode != "parallel":
+            raise ValueError("U-Net 深度分组要求使用 parallel 解码")
         self.lat_range = tuple(float(value) for value in lat_range)
         self.lon_range = tuple(float(value) for value in lon_range)
         self.source_lat_descending = bool(source_lat_descending)
@@ -82,8 +100,10 @@ class B4CPlusDepthFormer(nn.Module):
             num_layers=self.encoder_layers,
             norm=nn.LayerNorm(self.d_model),
         )
-        self.previous_field_embedding = PatchEmbedding2D(
-            1, self.d_model, self.output_patch_size
+        self.previous_field_embedding = (
+            PatchEmbedding2D(1, self.d_model, self.output_patch_size)
+            if self.decoding_mode == "autoregressive"
+            else None
         )
         self.depth_embedding = ContinuousDepthEmbedding(depth_values, self.d_model)
         self.bos_token = nn.Parameter(torch.zeros(1, 1, self.d_model))
@@ -117,12 +137,13 @@ class B4CPlusDepthFormer(nn.Module):
             raise ValueError("SST 与 SSH/SSS 的 batch size 不一致")
         bottleneck, skips = self.spatial_encoder(sst, ssh_sss, output_size)
         grid_size = bottleneck.shape[-2:]
-        expected_grid = self.previous_field_embedding.grid_size(*output_size)
-        if tuple(grid_size) != tuple(expected_grid):
-            raise RuntimeError(
-                "C+ bottleneck 与 previous-field 网格不一致: "
-                f"{tuple(grid_size)} vs {tuple(expected_grid)}"
-            )
+        if self.previous_field_embedding is not None:
+            expected_grid = self.previous_field_embedding.grid_size(*output_size)
+            if tuple(grid_size) != tuple(expected_grid):
+                raise RuntimeError(
+                    "C+ bottleneck 与 previous-field 网格不一致: "
+                    f"{tuple(grid_size)} vs {tuple(expected_grid)}"
+                )
         tokens = bottleneck.flatten(2).transpose(1, 2)
         position = self.spatial_position(
             *grid_size, dtype=tokens.dtype, device=tokens.device
@@ -153,7 +174,31 @@ class B4CPlusDepthFormer(nn.Module):
         bottleneck = decoded.transpose(2, 3).reshape(
             batch, num_depths, channels, grid_h, grid_w
         )
-        return self.spatial_decoder(bottleneck, skips, output_size)
+        chunk_size = self.spatial_decode_chunk_size
+        if not chunk_size or num_depths <= chunk_size:
+            return self.spatial_decoder(bottleneck, skips, output_size)
+
+        # Group only the full-resolution reconstruction after depth attention.
+        # During training recompute each group's activations in backward.
+        predictions = []
+        for chunk in bottleneck.split(chunk_size, dim=1):
+            if self.training and torch.is_grad_enabled():
+                prediction = checkpoint(
+                    self.spatial_decoder, chunk, skips, output_size, use_reentrant=False
+                )
+            else:
+                prediction = self.spatial_decoder(chunk, skips, output_size)
+            predictions.append(prediction)
+        return torch.cat(predictions, dim=1)
+
+    def _parallel_decode(self, memory, grid_size, position, skips, output_size):
+        depth_position = self.depth_embedding(
+            dtype=memory.dtype, device=memory.device
+        ).view(1, self.num_depths, 1, self.d_model)
+        query = self.bos_token + position.unsqueeze(1) + depth_position
+        query = query.expand(memory.shape[0], -1, -1, -1)
+        decoded = self.depth_decoder(query, memory)
+        return self._decode_spatial(decoded, grid_size, skips, output_size)
 
     def _parallel_teacher_forced(
         self, memory, grid_size, position, skips, target, output_size
@@ -242,6 +287,10 @@ class B4CPlusDepthFormer(nn.Module):
         teacher_forcing_ratio = float(teacher_forcing_ratio)
         if not 0.0 <= teacher_forcing_ratio <= 1.0:
             raise ValueError("teacher_forcing_ratio 必须位于 [0,1]")
+        if self.decoding_mode == "parallel" and (
+            target is not None or teacher_forcing_ratio
+        ):
+            raise ValueError("并行解码不接收 target 或非零 teacher_forcing_ratio")
         if target is not None:
             if target.ndim != 4 or target.shape[1] != self.num_depths:
                 raise ValueError(
@@ -263,6 +312,8 @@ class B4CPlusDepthFormer(nn.Module):
         memory, grid_size, position, skips = self.encode_surface(
             sst, ssh_sss, output_size
         )
+        if self.decoding_mode == "parallel":
+            return self._parallel_decode(memory, grid_size, position, skips, output_size)
         if target is not None and teacher_forcing_ratio >= 1.0:
             return self._parallel_teacher_forced(
                 memory, grid_size, position, skips, target, output_size
@@ -299,6 +350,8 @@ class B4CPlusDepthFormer(nn.Module):
             "output_patch_size": self.output_patch_size,
             "base_grid_size": list(self.base_grid_size),
             "depth_attention": self.depth_attention,
+            "decoding_mode": self.decoding_mode,
+            "spatial_decode_chunk_size": self.spatial_decode_chunk_size,
             "lat_range": list(self.lat_range),
             "lon_range": list(self.lon_range),
             "source_lat_descending": self.source_lat_descending,
@@ -311,7 +364,7 @@ class B4CPlusDepthFormer(nn.Module):
             "skip_connections": ["289x193", "145x97", "73x49"],
             "full_resolution_skip": True,
             "surface_memory": "4-layer spatial Transformer encoder",
-            "depth_decoder": "causal self-attention plus memory cross-attention",
+            "depth_decoder": f"{self.depth_attention} self-attention plus memory cross-attention",
             "reconstruction": "single 289x193 head after three full-pyramid skip fusions",
             "regrid": self.spatial_encoder.sst_regrid.config_dict(),
         }
@@ -328,6 +381,7 @@ class B4CPlusDepthFormer(nn.Module):
         counts = {
             name: sum(parameter.numel() for parameter in module.parameters())
             for name, module in modules.items()
+            if module is not None
         }
         counts["position_and_bos"] = (
             self.spatial_position.embedding.numel() + self.bos_token.numel()
