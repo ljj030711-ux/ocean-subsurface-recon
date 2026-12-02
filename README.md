@@ -1,6 +1,77 @@
-# Ocean Subsurface Recon
+# Ocean Subsurface Recon · B5
 
-本项目用海表场重建水下多深度温度或盐度结构，当前包含 `Du_Unet`、`Joint_Du_Unet`、`Joint_DUViT`、`B3_DepthFormer`、`B4_CPlus`、`HVCARefiner`、`ocean_transformer`、`2dvar` 和 `modas`。
+B5 用同一天的海表温度（SST）、海表高度（SSH）和海表盐度（SSS），在南海及邻近海域重建三维海温。本分支对应 **28 层并行双向 DepthFormer–U-Net** 实验，原来的逐层温度图反馈与因果注意力架构见 [B4 分支](https://github.com/ljj030711-ux/ocean-subsurface-recon/tree/B4)。
+
+## B5 模型
+
+1. 用原生网格 CNN 分别编码 `480×320` 的 SST 和 `192×128` 的 SSH/SSS，按经纬度重网格到 `289×193` 后融合。共享金字塔将特征下采样至 `145×97 → 73×49 → 37×25`，海表 Transformer 生成 `925×128` 的海表记忆。
+2. 用共享可学习查询向量、真实深度编码和水平位置编码构造 28 层查询。在同一水平 patch 上做双向深度自注意力，并通过交叉注意力读取海表记忆。训练和推理使用相同的查询来源，无需 teacher forcing。
+3. 用共享 U-Net 将各层特征恢复为 `289×193` 温度图。实验每组恢复 4 层，训练时对各组使用激活检查点，降低全分辨率解码的显存占用。分组发生在深度注意力之后，28 层特征仍在同一次 Transformer 前向中交互。
+
+`glorys12v1_all_size` 的实验范围为 0–24°N、105–121°E，输出网格为 1/12°，28 个深度为 0.49–266.04 m。实验配置包含 **3,627,105** 个可训练参数。
+
+训练与测试沿用 `--method b4_cplus` 和 `B4_CPlus_*` 文件名。训练命令通过 `--b4-decoding-mode parallel --b4-depth-attention bidirectional` 选择 B5。测试时根据 checkpoint 元数据恢复解码方式、注意力掩码和 U-Net 分组大小。
+
+## 复现实验
+
+准备 `glorys12v1_all_size` 使用的 SST、SSH、SSS 和温度标签 NPY，以及仅用 2002–2021 年训练集拟合的归一化统计。训练、验证和测试按时间分别使用 2002–2021 年、2022 年和 2023 年。已记录的 B5 GPU 环境是 Python 3.10、PyTorch 2.11.0+cu128、CUDA 12.8、RTX 5090。使用同类 GPU 环境时，按对应 CUDA 版本安装 PyTorch，其他依赖见 [requirements.txt](requirements.txt)。
+
+### 训练
+
+按本机路径修改 `DATA`、`STATS` 和 `RUN`。省略 `--depth-indices` 时使用数据配置的全部 28 层。
+
+```bash
+DATA=./data/raw_all_size/npy
+STATS=./data/normalization_stats/glorys12v1_temperature_2002_2021.npz
+RUN=./outputs/B5_Parallel_Bidirectional_28depths
+
+python -u train.py \
+  --method b4_cplus --target-var temperature \
+  --dataset-profile glorys12v1_all_size \
+  --data-dir "$DATA" --normalization-stats-path "$STATS" \
+  --start-date 2002-01-01 --end-date 2023-12-31 \
+  --epochs 50 --batch-size 8 --lr 1e-4 --patience 10 --seed 42 \
+  --num-workers 4 --prefetch-factor 2 --pin-memory --persistent-workers \
+  --b4-d-model 128 --b4-nhead 8 --b4-encoder-layers 4 --b4-decoder-layers 3 \
+  --b4-dim-feedforward 512 --b4-dropout 0.1 \
+  --b4-native-base-channels 32 --b4-fusion-channels 64 \
+  --b4-base-grid-height 37 --b4-base-grid-width 25 \
+  --b4-decoding-mode parallel --b4-depth-attention bidirectional \
+  --b4-spatial-decode-chunk-size 4 \
+  --checkpoint-dir "$RUN/checkpoints" --output-dir "$RUN/outputs"
+```
+
+训练使用 AdamW（权重衰减 `1e-4`）、按 epoch 余弦退火（最低学习率 `5e-6`）以及逐深度计算后等权平均的 masked RMSE。按 2022 年验证损失保存最佳权重；命令将权重写入 `$RUN/checkpoints`，配置、训练历史和损失曲线写入 `$RUN/outputs`。推荐显式传入 `--batch-size 8`，该设置已在实验所用 RTX 5090 上完成训练。
+
+### 2023 全年测试
+
+```bash
+python -u test.py \
+  --method b4_cplus --target-var temperature \
+  --dataset-profile glorys12v1_all_size \
+  --data-dir "$DATA" --normalization-stats-path "$STATS" \
+  --checkpoint "$RUN/checkpoints/B4_CPlus_temperature_28depths_best.pth" \
+  --start-date 2002-01-01 --end-date 2023-12-31 \
+  --eval-start 2023-01-01 --eval-end 2023-12-31 --eval-batch-size 8 \
+  --panel-days 2023-05-26,2023-07-21,2023-08-12 \
+  --output-dir "$RUN/outputs" --seed 42
+```
+
+测试保存汇总 JSON、含逐日逐层指标的 `evaluation_metrics_*.npz`，以及指定案例的 `case_fields/*.npz`。与 B4 六层模型对照时，可直接从 28 层指标和案例文件按原始层号 `0,4,9,17,24,27` 抽取对应层。六层合并的 MAE 按有效点数加权，RMSE 先加权平均各层 MSE 再开方。若需要测试脚本直接导出六层的完整汇总（含合并 R²、相关系数），给测试命令添加 `--depth-indices 0,4,9,17,24,27`，使用独立的输出目录。此时模型仍完整生成 28 层。
+
+## 已记录的结果
+
+2023 全年、GLORYS12V1 28 层温度重建。MAE 和 RMSE 汇总所有有效海洋网格点，SSIM 在原始温度场上计算，ACC 使用相对于训练期月气候态的距平。
+
+| 模型 | 训练 batch | MAE ↓（°C） | RMSE ↓（°C） | 原始场 SSIM ↑ | 距平 ACC ↑ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| B5 并行双向 DepthFormer–U-Net | 8 | **0.4288** | **0.6002** | **0.8164** | **0.5836** |
+| B4 自回归，28 层 | 1 | 0.4591 | 0.6546 | 0.8118 | 0.5578 |
+| B2 Joint DUViT，28 层 | 1 | 0.4617 | 0.6347 | 0.8132 | 0.5782 |
+
+B5 在第 10 轮获得最佳验证损失 `0.660594`，第 20 轮早停，平均每轮约 35.2 分钟（含验证）。B4 在第 2 轮进入混合 teacher forcing 后每轮约 125 分钟。表中对比的是各自的实验配置，训练 batch、深度解码方式、注意力方向和 teacher forcing 均有差异。
+
+---
 
 ## 总览
 
@@ -15,14 +86,10 @@
 - checkpoint 根目录：`checkpoints/{paradigm}/{method}/`
 - Du_Unet 输出：`outputs/2dto2d/Du_Unet/{temperature|salinity}/`
 - Du_Unet 权重：`checkpoints/2dto2d/Du_Unet/{temperature|salinity}/`
-- Joint_Du_Unet 输出：`outputs/2dto2d/Joint_Du_Unet/{temperature|salinity}/`
-- Joint_Du_Unet 权重：`checkpoints/2dto2d/Joint_Du_Unet/{temperature|salinity}/`
-- Joint_DUViT 输出：`outputs/2dto2d/Joint_DUViT/{temperature|salinity}/`
-- Joint_DUViT 权重：`checkpoints/2dto2d/Joint_DUViT/{temperature|salinity}/`
 - B3_DepthFormer 输出：`outputs/2dto2d/B3_DepthFormer/{temperature|salinity}/`
 - B3_DepthFormer 权重：`checkpoints/2dto2d/B3_DepthFormer/{temperature|salinity}/`
-- B4_CPlus 输出：`outputs/2dto2d/B4_CPlus/{temperature|salinity}/`
-- B4_CPlus 权重：`checkpoints/2dto2d/B4_CPlus/{temperature|salinity}/`
+- 当前 B5 分支的 Joint_Du_Unet、Joint_DUViT 和 B4_CPlus 直接使用 `--output-dir`（默认 `outputs/`）与 `--checkpoint-dir`（默认 `checkpoints/`）。文件名包含模型和目标变量，案例保存在 `--output-dir` 的 `case_fields/` 子目录。
+- 测试可用 `--checkpoint` 或原 `--checkpoint-dir` 根目录读取旧的 `2dto2d/{模型}/{temperature|salinity}/` 权重。下文 B1、B2 的六层命令和目录示例对应各自的独立分支。
 - HVCARefiner 输出与权重：`outputs/2dto2d/HVCARefiner/`
 - OceanTransformer 输出：`outputs/2dto3d/ocean_transformer/`
 - 2DVar 输出：`outputs/2dto3d/2dvar/`
@@ -34,14 +101,9 @@ Du_Unet、Joint_Du_Unet、Joint_DUViT、B3_DepthFormer、B4_CPlus和HVCARefiner�
 
 - `outputs/2dto2d/Du_Unet/Du_Unet_train_config.json`
 - `outputs/2dto2d/Du_Unet/Du_Unet_test_config.json`
-- `outputs/2dto2d/Joint_Du_Unet/{target_var}/Joint_Du_Unet_train_config_{depth_tag}.json`
-- `outputs/2dto2d/Joint_Du_Unet/{target_var}/Joint_Du_Unet_test_config_{depth_tag}.json`
-- `outputs/2dto2d/Joint_DUViT/{target_var}/Joint_DUViT_train_config_{depth_tag}.json`
-- `outputs/2dto2d/Joint_DUViT/{target_var}/Joint_DUViT_test_config_{depth_tag}.json`
 - `outputs/2dto2d/B3_DepthFormer/{target_var}/B3_DepthFormer_train_config_{depth_tag}.json`
 - `outputs/2dto2d/B3_DepthFormer/{target_var}/B3_DepthFormer_test_config_{depth_tag}.json`
-- `outputs/2dto2d/B4_CPlus/{target_var}/B4_CPlus_train_config_{depth_tag}.json`
-- `outputs/2dto2d/B4_CPlus/{target_var}/B4_CPlus_test_config_{depth_tag}.json`
+- `<--output-dir>/{Joint_Du_Unet|Joint_DUViT|B4_CPlus}_{train|test}_config_{target_var}_{depth_tag}.json`
 - HVCARefiner 训练配置：`<train --save-dir>/HVCARefiner_train_config.json`
 - HVCARefiner 测试配置：`<test --save-dir>/HVCARefiner_test_config.json`
 
@@ -49,7 +111,9 @@ Du_Unet、Joint_Du_Unet、Joint_DUViT、B3_DepthFormer、B4_CPlus和HVCARefiner�
 
 统一训练入口会在每个 epoch 日志末尾输出 `Time: ...s`，训练结束后输出总耗时、平均每轮耗时和实际轮数。对应的原有 `training_history_*.npz` 还会保存 `epoch_times_seconds` 与 `total_training_seconds`，无需新增计时文件；总耗时包含训练循环、验证、最佳权重保存和早停判断。
 
-联合深度模型使用 `--spatial-panels --panel-days ... --target-levels ...` 时，除三联PNG外，还会在同一水平图目录自动保存一个压缩的 `case_fields_*.npz`。其中包含指定日期和深度的预测、真值、训练月气候态、距平场、误差场、有效掩膜、经纬度及MAE/RMSE/R²/Corr/SSIM/ACC，便于多个实验统一重绘和案例对比。
+联合深度模型使用 `--panel-days ... --target-levels ...` 时，会保存 `case_fields/case_fields_*.npz`，其中包括指定日期和深度的预测、真值、训练月气候态、距平场、误差场、有效掩膜、经纬度及 MAE/RMSE/R²/Corr/SSIM/ACC，便于多个实验统一重绘和案例对比。
+
+2dto2d 温度 SSIM 衡量还原到摄氏度的完整温度场。每个深度的 `data_range` 固定为 2002–2021 年训练期有效真值的 P99−P1，分位数只用于定尺度，不裁剪温度。窗口仍为 11×11 高斯窗口（`sigma=1.5`），只纳入有效海洋权重至少 80% 的窗口；全年 SSIM 仍对有效的日×深度等权平均。测试配置记录每层尺度，全年指标 NPZ 用 `ssim_field=raw_temperature` 区分旧的距平结果。ACC 仍基于训练月气候态距平，训练和盐度 SSIM 不变。
 
 ### 安装
 
@@ -73,9 +137,7 @@ B3 将 SST、SSH、SSS 编码为共享海表记忆，以可学习 BOS token 启�
 
 ## B4：C+ 原生网格多尺度 DepthFormer
 
-B4 不覆盖 B3：代码位于独立的 `B4` 分支和 `ocean-subsurface-recon-b4` 工作目录。C+ 先在 SST 480×320 与 SSH/SSS 192×128 的原生网格上卷积提取特征，再依据真实经纬度一次性重网格到 145×97；之后使用共享 U-Net 金字塔、与 B3 一致的 37×25 Surface/Depth Transformer 空间网格、保留 memory cross-attention 的因果深度 Decoder，以及三尺度 U-Net 解码器生成 28×289×193 温度场。
-
-默认28层模型共有 **3,325,350** 个可训练参数，比原始B3的1,889,441个增加 **1,435,909（+76.00%）**。完整尺寸流、逐模块参数量、训练与测试命令见 [B4 C+ 实现说明](docs/B4_CPLUS.md)。
+B4 自回归模型先编码当日海表场，再通过因果深度注意力和上一层温度图反馈，从浅到深重建各层温度。B4 v5 和 B5 共用从 `289×193` 起始的全分辨率 U-Net 金字塔。原架构的尺寸流见 [B4 C+ 实现说明](docs/B4_CPLUS.md)。
 
 ## Du_Unet
 
@@ -748,7 +810,7 @@ python test.py --method modas \
 
 - 路径和日期：`config.py` 中的 `DATA_DIR`、`OUTPUTS_ROOT`、`CHECKPOINTS_ROOT`、`DATA_START_DATE`、`TEST_START_DATE`。
 - Du_Unet 超参数：`DU_UNET_*`。
-- Joint_Du_Unet 沿用 `DU_UNET_*` 优化设置，并动态读取当前profile的深度数。
-- Joint_DUViT沿用`DU_UNET_*`优化设置；空间ViT结构参数位于`JOINT_DUVIT_*`。
+- Joint_Du_Unet、Joint_DUViT 与 B4_CPlus 共用 `B4_CPLUS_*` 训练默认值和 AdamW（权重衰减 `1e-4`），学习率按总轮数做余弦退火，最低为初始值的 5%。命令行传入的训练轮数、batch size、初始学习率和早停耐心值优先。
+- Joint_Du_Unet 和 Joint_DUViT 的输出深度数由所选深度决定。Joint_DUViT 的空间 ViT 参数位于 `JOINT_DUVIT_*`。
 - OceanTransformer 超参数：`TWODTO3D_*`。
 - 深度列表：`DEPTH_LEVELS_25M`、`DEPTH_LEVELS_26M`。
