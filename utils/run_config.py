@@ -7,7 +7,7 @@ from datetime import datetime
 
 import numpy as np
 
-from config import PARADIGM_2DTO2D
+from config import DIRECT_OUTPUT_METHODS, PARADIGM_2DTO2D, get_output_dir
 
 
 def model_config_path(
@@ -16,14 +16,45 @@ def model_config_path(
     stage,
     target_var=None,
     run_tag=None,
+    *,
+    legacy_layout=False,
 ):
-    directory = os.path.join(output_root, PARADIGM_2DTO2D, model_name)
-    if target_var:
-        directory = os.path.join(directory, target_var)
+    directory = get_output_dir(
+        PARADIGM_2DTO2D, model_name, output_root, target_var, legacy_layout=legacy_layout,
+    )
+    var_suffix = (
+        f"_{target_var}"
+        if model_name.lower() in DIRECT_OUTPUT_METHODS and target_var and not legacy_layout
+        else ""
+    )
     suffix = f"_{run_tag}" if run_tag else ""
     return os.path.join(
-        directory, f"{model_name}_{stage}_config{suffix}.json"
+        directory, f"{model_name}_{stage}_config{var_suffix}{suffix}.json"
     )
+
+
+def existing_train_config_path(
+    output_root, model_name, target_var=None, run_tag=None, *, checkpoint_path=None
+):
+    path = model_config_path(output_root, model_name, "train", target_var, run_tag)
+    if model_name.lower() not in DIRECT_OUTPUT_METHODS:
+        return path
+
+    legacy = model_config_path(
+        output_root, model_name, "train", target_var, run_tag, legacy_layout=True,
+    )
+    if not os.path.isfile(legacy):
+        return path
+    if not os.path.isfile(path):
+        return legacy
+    if checkpoint_path:
+        checkpoint_path = os.path.abspath(checkpoint_path)
+        for candidate in (path, legacy):
+            config = load_run_config(candidate) or {}
+            recorded = config.get("paths", {}).get("checkpoint")
+            if recorded and os.path.abspath(recorded) == checkpoint_path:
+                return candidate
+    return path
 
 
 def to_jsonable(value):

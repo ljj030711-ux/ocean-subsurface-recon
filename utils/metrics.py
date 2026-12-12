@@ -291,8 +291,12 @@ def compute_day_depth_metrics(
     ssim_win_size=11,
     ssim_sigma=1.5,
     ssim_min_valid_fraction=0.8,
+    *,
+    ssim_field="anomaly",
 ):
-    """计算一个 batch 的每天×每层数值和水平结构指标。"""
+    """计算一个 batch 的每天×每层指标；ACC 始终使用距平。"""
+    if ssim_field not in {"raw", "anomaly"}:
+        raise ValueError(f"不支持的 SSIM 计算场: {ssim_field}")
     y_true = np.asarray(y_true, dtype=np.float64)
     y_pred = np.asarray(y_pred, dtype=np.float64)
     mask = np.asarray(mask)
@@ -311,7 +315,7 @@ def compute_day_depth_metrics(
             f"expected={(12, num_depths, height, width)}, actual={climatology.shape}"
         )
     data_ranges = np.asarray(ssim_data_range, dtype=np.float64)
-    if data_ranges.shape != (num_depths,) or np.any(data_ranges <= 0):
+    if data_ranges.shape != (num_depths,) or not np.isfinite(data_ranges).all() or np.any(data_ranges <= 0):
         raise ValueError(
             f"ssim_data_range 应为长度D的正数，实际: {data_ranges}"
         )
@@ -356,9 +360,13 @@ def compute_day_depth_metrics(
             acc_value, acc_count = masked_pearson_correlation(
                 true_anomaly, pred_anomaly, mask=valid
             )
+            ssim_true, ssim_pred = (
+                (y_true[day_index, depth_index], y_pred[day_index, depth_index])
+                if ssim_field == "raw" else (true_anomaly, pred_anomaly)
+            )
             ssim_value, ssim_windows = masked_ssim(
-                true_anomaly,
-                pred_anomaly,
+                ssim_true,
+                ssim_pred,
                 mask=valid,
                 data_range=data_ranges[depth_index],
                 win_size=ssim_win_size,

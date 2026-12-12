@@ -11,18 +11,12 @@
 
 ### 目录规则
 
-- 训练/测试结果根目录：`outputs/{paradigm}/{method}/`
-- checkpoint 根目录：`checkpoints/{paradigm}/{method}/`
 - Du_Unet 输出：`outputs/2dto2d/Du_Unet/{temperature|salinity}/`
 - Du_Unet 权重：`checkpoints/2dto2d/Du_Unet/{temperature|salinity}/`
-- Joint_Du_Unet 输出：`outputs/2dto2d/Joint_Du_Unet/{temperature|salinity}/`
-- Joint_Du_Unet 权重：`checkpoints/2dto2d/Joint_Du_Unet/{temperature|salinity}/`
-- Joint_DUViT 输出：`outputs/2dto2d/Joint_DUViT/{temperature|salinity}/`
-- Joint_DUViT 权重：`checkpoints/2dto2d/Joint_DUViT/{temperature|salinity}/`
 - B3_DepthFormer 输出：`outputs/2dto2d/B3_DepthFormer/{temperature|salinity}/`
 - B3_DepthFormer 权重：`checkpoints/2dto2d/B3_DepthFormer/{temperature|salinity}/`
-- B4_CPlus 输出：`outputs/2dto2d/B4_CPlus/{temperature|salinity}/`
-- B4_CPlus 权重：`checkpoints/2dto2d/B4_CPlus/{temperature|salinity}/`
+- 当前 B4 分支的 Joint_Du_Unet、Joint_DUViT 和 B4_CPlus 直接使用 `--output-dir`（默认 `outputs/`）与 `--checkpoint-dir`（默认 `checkpoints/`）。文件名包含模型和目标变量，案例保存在输出目录的 `case_fields/` 子目录。
+- 测试可通过 `--checkpoint` 或原来的 `--checkpoint-dir` 根目录读取旧的 `2dto2d/{模型}/{temperature|salinity}/` 权重。下文 B1 和 B2 的六层命令和目录示例对应各自的独立分支。
 - HVCARefiner 输出与权重：`outputs/2dto2d/HVCARefiner/`
 - OceanTransformer 输出：`outputs/2dto3d/ocean_transformer/`
 - 2DVar 输出：`outputs/2dto3d/2dvar/`
@@ -34,14 +28,9 @@ Du_Unet、Joint_Du_Unet、Joint_DUViT、B3_DepthFormer、B4_CPlus和HVCARefiner�
 
 - `outputs/2dto2d/Du_Unet/Du_Unet_train_config.json`
 - `outputs/2dto2d/Du_Unet/Du_Unet_test_config.json`
-- `outputs/2dto2d/Joint_Du_Unet/{target_var}/Joint_Du_Unet_train_config_{depth_tag}.json`
-- `outputs/2dto2d/Joint_Du_Unet/{target_var}/Joint_Du_Unet_test_config_{depth_tag}.json`
-- `outputs/2dto2d/Joint_DUViT/{target_var}/Joint_DUViT_train_config_{depth_tag}.json`
-- `outputs/2dto2d/Joint_DUViT/{target_var}/Joint_DUViT_test_config_{depth_tag}.json`
 - `outputs/2dto2d/B3_DepthFormer/{target_var}/B3_DepthFormer_train_config_{depth_tag}.json`
 - `outputs/2dto2d/B3_DepthFormer/{target_var}/B3_DepthFormer_test_config_{depth_tag}.json`
-- `outputs/2dto2d/B4_CPlus/{target_var}/B4_CPlus_train_config_{depth_tag}.json`
-- `outputs/2dto2d/B4_CPlus/{target_var}/B4_CPlus_test_config_{depth_tag}.json`
+- Joint_Du_Unet、Joint_DUViT 和 B4_CPlus 的配置保存在 `--output-dir`，文件名为 `{model}_{train|test}_config_{target_var}_{depth_tag}.json`。
 - HVCARefiner 训练配置：`<train --save-dir>/HVCARefiner_train_config.json`
 - HVCARefiner 测试配置：`<test --save-dir>/HVCARefiner_test_config.json`
 
@@ -49,7 +38,9 @@ Du_Unet、Joint_Du_Unet、Joint_DUViT、B3_DepthFormer、B4_CPlus和HVCARefiner�
 
 统一训练入口会在每个 epoch 日志末尾输出 `Time: ...s`，训练结束后输出总耗时、平均每轮耗时和实际轮数。对应的原有 `training_history_*.npz` 还会保存 `epoch_times_seconds` 与 `total_training_seconds`，无需新增计时文件；总耗时包含训练循环、验证、最佳权重保存和早停判断。
 
-联合深度模型使用 `--spatial-panels --panel-days ... --target-levels ...` 时，除三联PNG外，还会在同一水平图目录自动保存一个压缩的 `case_fields_*.npz`。其中包含指定日期和深度的预测、真值、训练月气候态、距平场、误差场、有效掩膜、经纬度及MAE/RMSE/R²/Corr/SSIM/ACC，便于多个实验统一重绘和案例对比。
+联合深度模型使用 `--panel-days ... --target-levels ...` 时，会保存 `case_fields/case_fields_*.npz`，其中包括指定日期和深度的预测、真值、训练月气候态、距平场、误差场、有效掩膜、经纬度和逐层指标。
+
+2dto2d 温度 SSIM 比较还原到摄氏度的完整温度场。每层的 `data_range` 为 2002–2021 年训练期该层有效真值的 P99−P1，温度场保留原值。SSIM 使用 11×11 高斯窗口（`sigma=1.5`）并要求窗口内有效海洋权重至少为 80%。全年 SSIM 对有效的日×深度结果等权平均。全年指标 NPZ 记录 `ssim_field=raw_temperature` 和各层的 `ssim_data_range_by_depth`。ACC 和盐度 SSIM 继续使用训练期月气候态距平。
 
 ### 安装
 
@@ -311,7 +302,7 @@ python -u test.py \
 depth-latitude。两种模式均复用 P10/P50/P90 代表日期，输出
 `Prediction / Truth / Absolute error` 垂向三联图。
 
-Joint时间段评估保留原有pooled `overall/by_depth/by_day` 指标，同时新增
+B1 独立分支的时间段评估保留原有 pooled `overall/by_depth/by_day` 指标，同时输出
 `day×depth` 的 MAE、RMSE、R²、correlation、SSIM 和 ACC。SSIM与ACC都使用
 2002–2021年训练期月气候态距平：ACC表示冷暖异常的空间相关；SSIM表示局部水平结构相似度。
 论文主要报告建议使用逐深度MAE/RMSE与SSIM/ACC；pooled R²和correlation仅作辅助，
@@ -748,7 +739,7 @@ python test.py --method modas \
 
 - 路径和日期：`config.py` 中的 `DATA_DIR`、`OUTPUTS_ROOT`、`CHECKPOINTS_ROOT`、`DATA_START_DATE`、`TEST_START_DATE`。
 - Du_Unet 超参数：`DU_UNET_*`。
-- Joint_Du_Unet 沿用 `DU_UNET_*` 优化设置，并动态读取当前profile的深度数。
-- Joint_DUViT沿用`DU_UNET_*`优化设置；空间ViT结构参数位于`JOINT_DUVIT_*`。
+- 当前 B4 分支的 Joint_Du_Unet、Joint_DUViT 和 B4_CPlus 共用 `B4_CPLUS_*` 训练默认值，使用 AdamW（权重衰减 `1e-4`）和按 epoch 的余弦退火，最低学习率为初始值的 5%。显式传入的训练轮数、batch size、初始学习率和早停耐心值优先。
+- Joint_Du_Unet 和 Joint_DUViT 的输出深度数由所选深度决定。Joint_DUViT 的空间 ViT 参数位于 `JOINT_DUVIT_*`。
 - OceanTransformer 超参数：`TWODTO3D_*`。
 - 深度列表：`DEPTH_LEVELS_25M`、`DEPTH_LEVELS_26M`。

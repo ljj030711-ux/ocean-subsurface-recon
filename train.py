@@ -333,6 +333,28 @@ def build_model(method, **kwargs):
     raise ValueError(f"未识别的方法: {method}")
 
 
+def build_adamw_cosine_optimization(model, lr, weight_decay, epochs):
+    """Build the optimizer, scheduler, and run metadata for joint-depth training."""
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(epochs, 1), eta_min=lr * 0.05
+    )
+    strategy = {
+        "optimizer": {
+            "name": type(optimizer).__name__,
+            "lr": lr,
+            "weight_decay": weight_decay,
+        },
+        "scheduler": {
+            "name": type(scheduler).__name__,
+            "t_max_epochs": scheduler.T_max,
+            "eta_min": scheduler.eta_min,
+            "step_on": "epoch",
+        },
+    }
+    return optimizer, scheduler, strategy
+
+
 def get_device():
     if torch.cuda.is_available():
         return torch.device("cuda")
@@ -1264,6 +1286,17 @@ def main():
             print(f"深度 {depth_m}m 训练完成，best val={best_val:.6f}")
         return
 
+    is_b3 = method == "b3_depthformer"
+    epochs = args.epochs or (B3_DEPTHFORMER_EPOCHS if is_b3 else B4_CPLUS_EPOCHS)
+    batch_size = args.batch_size or (
+        B3_DEPTHFORMER_BATCH_SIZE if is_b3 else B4_CPLUS_BATCH_SIZE
+    )
+    lr = args.lr or (B3_DEPTHFORMER_LR if is_b3 else B4_CPLUS_LR)
+    patience = args.patience or (
+        B3_DEPTHFORMER_PATIENCE if is_b3 else B4_CPLUS_PATIENCE
+    )
+    weight_decay = B3_DEPTHFORMER_WEIGHT_DECAY if is_b3 else B4_CPLUS_WEIGHT_DECAY
+
     if method in {"b3_depthformer", "b4_cplus"}:
         is_b4 = method == "b4_cplus"
         model_label = "B4_CPlus" if is_b4 else "B3_DepthFormer"
@@ -1271,19 +1304,6 @@ def main():
             "B4_CPlus_native_single_regrid_depthformer"
             if is_b4
             else "B3_BOS_depth_autoregressive"
-        )
-        epochs = args.epochs or (
-            B4_CPLUS_EPOCHS if is_b4 else B3_DEPTHFORMER_EPOCHS
-        )
-        batch_size = args.batch_size or (
-            B4_CPLUS_BATCH_SIZE if is_b4 else B3_DEPTHFORMER_BATCH_SIZE
-        )
-        lr = args.lr or (B4_CPLUS_LR if is_b4 else B3_DEPTHFORMER_LR)
-        patience = args.patience or (
-            B4_CPLUS_PATIENCE if is_b4 else B3_DEPTHFORMER_PATIENCE
-        )
-        weight_decay = (
-            B4_CPLUS_WEIGHT_DECAY if is_b4 else B3_DEPTHFORMER_WEIGHT_DECAY
         )
         depth_indices = parse_depth_indices(args.depth_indices, depth_levels)
         if depth_indices != sorted(depth_indices):
@@ -1360,15 +1380,8 @@ def main():
             shuffle=False,
             **val_loader_kwargs,
         )
-        optimizer = torch.optim.AdamW(
-            model.parameters(),
-            lr=lr,
-            weight_decay=weight_decay,
-        )
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer,
-            T_max=max(epochs, 1),
-            eta_min=lr * 0.05,
+        optimizer, scheduler, optimization_strategy = build_adamw_cosine_optimization(
+            model, lr, weight_decay, epochs
         )
         teacher_forcing_schedule = (
             (
@@ -1425,17 +1438,7 @@ def main():
                 "mode": "min",
                 "patience": patience,
             },
-            "optimizer": {
-                "name": "AdamW",
-                "lr": lr,
-                "weight_decay": weight_decay,
-            },
-            "scheduler": {
-                "name": "CosineAnnealingLR",
-                "t_max_epochs": epochs,
-                "eta_min": lr * 0.05,
-                "step_on": "epoch",
-            },
+            **optimization_strategy,
             "teacher_forcing": {
                 "start_ratio": teacher_forcing_schedule[0],
                 "end_ratio": teacher_forcing_schedule[1],
@@ -1611,10 +1614,6 @@ def main():
             if is_duvit
             else JOINT_DU_UNET_LOSS_CURVE_TEMPLATE
         )
-        epochs = args.epochs or DU_UNET_EPOCHS
-        batch_size = args.batch_size or DU_UNET_BATCH_SIZE
-        lr = args.lr or DU_UNET_LR
-        patience = args.patience or DU_UNET_PATIENCE
         depth_indices = parse_depth_indices(args.depth_indices, depth_levels)
         selected_depth_levels = [depth_levels[idx] for idx in depth_indices]
         num_outputs = len(depth_indices)
@@ -1636,7 +1635,6 @@ def main():
         )
         architecture_config["source_depth_indices"] = list(depth_indices)
         param_stats = count_model_parameters(model)
-        scheduler_step_size = max(epochs // 3, 1)
         train_loader_kwargs = dataloader_kwargs(args, device, seed_offset=0)
         val_loader_kwargs = dataloader_kwargs(args, device, seed_offset=1)
 
@@ -1652,11 +1650,8 @@ def main():
             shuffle=False,
             **val_loader_kwargs,
         )
-        optimizer = torch.optim.Adam(
-            model.parameters(), lr=lr, weight_decay=DU_UNET_WEIGHT_DECAY
-        )
-        scheduler = torch.optim.lr_scheduler.StepLR(
-            optimizer, step_size=scheduler_step_size, gamma=0.5
+        optimizer, scheduler, optimization_strategy = build_adamw_cosine_optimization(
+            model, lr, weight_decay, epochs
         )
 
         ckpt_name = ckpt_template.format(
@@ -1684,17 +1679,7 @@ def main():
                 "mode": "min",
                 "patience": patience,
             },
-            "optimizer": {
-                "name": "Adam",
-                "lr": lr,
-                "weight_decay": DU_UNET_WEIGHT_DECAY,
-            },
-            "scheduler": {
-                "name": "StepLR",
-                "step_size": scheduler_step_size,
-                "gamma": 0.5,
-                "step_on": "epoch",
-            },
+            **optimization_strategy,
             "warmup": {
                 "enabled": False,
                 "epochs": 0,
@@ -1753,7 +1738,7 @@ def main():
                     "batch_size": batch_size,
                     "lr": lr,
                     "learning_rate": lr,
-                    "weight_decay": DU_UNET_WEIGHT_DECAY,
+                    "weight_decay": weight_decay,
                     "patience": patience,
                     "depth_indices": depth_indices,
                     "depth_m": selected_depth_levels,
@@ -1763,6 +1748,7 @@ def main():
                 "loss_config": {
                     "name": "masked_depth_mean_rmse_loss",
                     "description": "mean of per-depth masked RMSE",
+                    "depth_weighting": "equal",
                     "vertical_regularization": False,
                 },
                 "parameter_count": param_stats,
